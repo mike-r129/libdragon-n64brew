@@ -20,10 +20,11 @@ void test_cache_invalidate(TestContext *ctx) {
 	// more, and with each candidate index (starting half the cache away
 	// from this frame, far from the stack) run the sequence once with
 	// nothing invalidated (j=0), where all of buf must still hold the
-	// cached fill. The checks below are unchanged and run at the first
-	// placement that passes (at the last candidate when none does, which
-	// reports the failure, as a bug of the invalidate would show at every
-	// placement).
+	// cached fill. dma_read writes its message into the next slot of the
+	// PI queue's ring (16 slots, spread over 16 or more cache lines): one
+	// run uses only two slots, so repeat it 8 times to go round the ring. The
+	// checks below are unchanged and run at the first placement that
+	// passes; when none does, the test fails.
 	uint8_t *area = memalign(16, BUF_SIZE + 8192);
 	DEFER(free(area));
 
@@ -31,20 +32,24 @@ void test_cache_invalidate(TestContext *ctx) {
 	ASSERT(rom != 0, "counter.dat not found");
 
 	uint8_t *buf = area;
+	bool intact = false;
 	for (int p=0;p<32;p++) {
 		uintptr_t want = ((uintptr_t)__builtin_frame_address(0) + 0x1000 + p*0x40) & 0x1FF0;
 		buf = area + ((want - ((uintptr_t)area & 0x1FF0)) & 0x1FF0);
 
-		memset(buf, 0xA0, BUF_SIZE);
-		for (int i=0;i<BUF_SIZE;i++) buf[i] += 0xA;
-		data_cache_hit_writeback_invalidate(buf, 0);
-		dma_read(UncachedAddr(buf), rom, 32);
-		dma_read(UncachedAddr(buf+32), rom, 32);
+		intact = true;
+		for (int r=0;r<8 && intact;r++) {
+			memset(buf, 0xA0, BUF_SIZE);
+			for (int i=0;i<BUF_SIZE;i++) buf[i] += 0xA;
+			data_cache_hit_writeback_invalidate(buf, 0);
+			dma_read(UncachedAddr(buf), rom, 32);
+			dma_read(UncachedAddr(buf+32), rom, 32);
 
-		bool intact = true;
-		for (int i=0;i<BUF_SIZE;i++) if (buf[i] != 0xAA) intact = false;
+			for (int i=0;i<BUF_SIZE;i++) if (buf[i] != 0xAA) intact = false;
+		}
 		if (intact) break;
 	}
+	ASSERT(intact, "no placement of buf keeps its cached data over a DMA with nothing invalidated");
 
 	// First 32 bytes of counter.dat (incrementing sequence).
 	static const uint8_t counter32[32] = {
