@@ -215,7 +215,7 @@ static int fsck_fat(fsck_ctx_t *ctx, cpakfs_id_t* fsid, cpakfs_fat_entry_t **out
                         "FAT page at 0x%x/0x%x has unsynchronized copies", 0x100+i, 0x100+fat_size+i);
 
                 // If we are in fix mode, write back this page to synchronize the copies.
-                if (ctx->mode == MODE_FIX) fat_dirty |= ((uint64_t)1 << (i >> 7));
+                if (ctx->mode == MODE_FIX) fat_dirty |= ((uint64_t)1 << (i / PAGE_SIZE)); // i is a byte offset here
             }
 
             // At least one of the FAT copies is valid. Keep the good one.
