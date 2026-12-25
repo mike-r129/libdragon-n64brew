@@ -115,6 +115,28 @@ class TestCommands(unittest.TestCase):
         self.assertEqual(code, 0, "fsck should pass after repair")
         self.assertIn("No issues found", out)
 
+    def test_fsck_repairs_unsynchronized_fat_page_of_any_bank(self):
+        """A FAT page whose copies differ is written back over that page only"""
+        for banks in (1, 2, 4):
+            pak = self._create_pak(str(banks))
+            src = self.tmp / "data.bin"
+            src.write_bytes(bytes(range(256)) * 40)
+            code, out, err = run_cpaktool(["add", str(pak), str(src)])
+            self.assertEqual(code, 0, err)
+            good = pak.read_bytes()
+
+            for page in range(banks):
+                for copy in range(2):
+                    with self.subTest(banks=banks, page=page, copy=copy):
+                        # Break the checksum of one copy: fsck takes the other one
+                        pak.write_bytes(good)
+                        offset = 0x100 + (copy * banks + page) * 256 + 0x80
+                        self._corrupt_file_at_offset(pak, offset, good[offset] ^ 0x55)
+
+                        code, out, err = run_cpaktool(["test", "--repair", str(pak)])
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(pak.read_bytes(), good, "repair must restore the pak")
+
     def test_fsck_invalid_files(self):
         """Test fsck behavior on various invalid files"""
         # Non-existent file
