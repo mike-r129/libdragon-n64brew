@@ -436,8 +436,8 @@ static void *__bbfs_open(char *name, int flags)
         // Search for an empty entry in the superblock where the file
         // can be written. 
         for (int i=0; i<BBFS_MAX_ENTRIES; i++) {
-            entry = &bbfs_superblock[0].entries[i];
-            if (!entry->valid) {
+            if (!bbfs_superblock[0].entries[i].valid) {
+                entry = &bbfs_superblock[0].entries[i];
                 memset(entry, 0, sizeof(bbfs_entry_t));
                 char *dot = strchr(name, '.');
                 strncpy(entry->name, name, dot ? dot-name : 8);
@@ -448,7 +448,7 @@ static void *__bbfs_open(char *name, int flags)
                 break;
             }
         }
-        if (!entry->valid) {
+        if (!entry) {
             errno = ENOSPC;
             return NULL;
         }
