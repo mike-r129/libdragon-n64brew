@@ -384,6 +384,7 @@ static bbfs_entry_t *bbfs_find_entry(const char *name, bool *invalid_name)
 }
 
 static int __bbfs_lseek(void *file, int offset, int whence);
+static void __bbfs_shrink(bbfs_entry_t *entry, int len);
 
 static void *__bbfs_open(char *name, int flags)
 {
@@ -432,6 +433,8 @@ static void *__bbfs_open(char *name, int flags)
         errno = ENOMEM;
         return NULL;
     }
+    if (flags & O_TRUNC)
+        __bbfs_shrink(entry, 0);
     file->entry = entry;
     file->pos = 0;
     file->block_prev_link = &entry->block;
@@ -440,8 +443,6 @@ static void *__bbfs_open(char *name, int flags)
         ((mode == O_RDONLY || mode == O_RDWR) ? BBFS_FLAGS_READING : 0) |
         ((mode == O_WRONLY || mode == O_RDWR) ? BBFS_FLAGS_WRITING : 0);
 
-    if (flags & O_TRUNC)
-        SB_WRITE(entry->size, 0);
     if (flags & O_APPEND)
         __bbfs_lseek(file, 0, SEEK_END);    // this also goes to the last block
     return file;
