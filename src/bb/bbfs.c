@@ -246,60 +246,91 @@ static void sb_record_write(void *data, int len)
     sb_record_write(&a, sizeof(a)); \
 })
 
-static bool sb_is_current(int block)
+/** @brief Write a superblock and check that it can be read back */
+static bool sb_write_block(int block, bbfs_superblock_t *sb)
 {
-    return block == bbfs_state.sb_block ||
-        (bbfs_state.num_superblocks > 1 && block == be16(bbfs_superblock[0].footer.link));
+    uint8_t buf[NAND_PAGE_SIZE] __attribute__((aligned(16)));
+
+    nand_erase_block(NAND_ADDR_MAKE(block, 0, 0));
+    // TODO: we could use the dirty mask here to switch between writing new data
+    // and copying data from the previous superblock index.
+    nand_write_pages(NAND_ADDR_MAKE(block, 0, 0), sizeof(bbfs_superblock_t) / NAND_PAGE_SIZE, sb, true);
+
+    for (int i=0; i<sizeof(bbfs_superblock_t) / NAND_PAGE_SIZE; i++) {
+        if (nand_read_pages(NAND_ADDR_MAKE(block, i, 0), 1, buf, NULL, true) < 0 ||
+            memcmp(buf, (uint8_t*)sb + i * NAND_PAGE_SIZE, NAND_PAGE_SIZE) != 0) {
+            tracef(1, "sb_flush: block %x does not keep its data", block);
+            return false;
+        }
+    }
+    return true;
 }
 
-static void sb_flush(void)
+static int sb_flush(void)
 {    
     if (!bbfs_state.sb_dirty[0] && !bbfs_state.sb_dirty[1]) {
         tracef(3, "sb_flush: dirty mask is empty, skipping");
-        return;
+        return 0;
     }
 
     int sb_area = bbfs_state.total_blocks - 16;
     int bidx = RANDN(16);
+    int num_superblocks = bbfs_state.num_superblocks;
 
-    // Select random superblock entries, but never overwrite the current ones: they
-    // are still needed if the power goes off before the new ones are complete.
-    while (sb_is_current(sb_area + bidx) ||
-           (bbfs_state.num_superblocks > 1 && sb_is_current(sb_area + (bidx+1) % 16)))
-        bidx = (bidx+1) % 16;
+    // Never overwrite the current superblocks: they are still needed if the
+    // power goes off before the new ones are complete.
+    int current_block = bbfs_state.sb_block;
+    int current_link = num_superblocks > 1 ? be16(bbfs_superblock[0].footer.link) : -1;
+
+    // Update sequence number. It must be the same in both superblocks.
+    for (int sbidx=0; sbidx < num_superblocks; sbidx++)
+        SB_WRITE(bbfs_superblock[sbidx].footer.seqno, be32(be32(bbfs_superblock[sbidx].footer.seqno) + 1));
 
     // Write superblocks in reverse order. We can have 2 superblocks in case
     // of a 128 MiB flash, and the first superblock contains a link to the
     // second one. Writing the second one first ensures that we know how
     // to fill the link in the first one.
-    for (int sbidx=bbfs_state.num_superblocks-1; sbidx >= 0; sbidx--) {
+    int new_link = -1;
+    for (int sbidx=num_superblocks-1; sbidx >= 0; sbidx--) {
         bbfs_superblock_t *sb = &bbfs_superblock[sbidx];
-
-        // Update sequence number
-        SB_WRITE(sb->footer.seqno, be32(be32(sb->footer.seqno) + 1));
 
         // Recalculate checksum
         sb->footer.checksum = 0;
         SB_WRITE(sb->footer.checksum, be16(BBFS_CHECKSUM - sb_calc_checksum(sb)));
 
-        nand_erase_block(NAND_ADDR_MAKE(sb_area + bidx, 0, 0));
-
-        // TODO: we could use the dirty mask here to switch between writing new data
-        // and copying data from the previous superblock index.
-        tracef(2, "sb_flush: writing superblock %d to block %x", sbidx, sb_area+bidx);
-        nand_write_pages(NAND_ADDR_MAKE(sb_area + bidx, 0, 0), sizeof(bbfs_superblock_t) / NAND_PAGE_SIZE, sb, true);
+        // Start from a random place, and take the first one that keeps the data
+        int block = -1;
+        for (int i=0; i<16; i++) {
+            int b = sb_area + bidx;
+            bidx = (bidx+1) % 16;
+            if (b == current_block || b == current_link || b == new_link || be16i(SB_FAT(b)) == FAT_BADBLOCK)
+                continue;
+            tracef(2, "sb_flush: writing superblock %d to block %x", sbidx, b);
+            if (sb_write_block(b, sb)) {
+                block = b;
+                break;
+            }
+        }
+        if (block < 0) {
+            // No place is left. The current superblocks stay the current ones.
+            if (num_superblocks > 1)
+                SB_WRITE(bbfs_superblock[0].footer.link, be16(current_link));
+            errno = EIO;
+            return -1;
+        }
         bbfs_state.sb_dirty[sbidx] = 0;
 
         // Fill the link in the previous superblock
-        if (sbidx > 0)
-            SB_WRITE(sb[-1].footer.link, be16(sb_area+bidx));
-        else
-            bbfs_state.sb_block = sb_area+bidx;
-
-        bidx = (bidx+1) % 16;
+        if (sbidx > 0) {
+            new_link = block;
+            SB_WRITE(sb[-1].footer.link, be16(block));
+        } else {
+            bbfs_state.sb_block = block;
+        }
     }
 
     bbfs_saved_blocks_update();
+    return 0;
 }
 
 static int bbfs_mount(void)
@@ -981,7 +1012,8 @@ static int __bbfs_close(void *file)
         __bbfs_page_end(f);
         __bbfs_write_block_end(f);
         // Write the superblock if dirty
-        sb_flush();
+        if (sb_flush() < 0)
+            ret = -1;
     }
 
     free(file);
@@ -1044,9 +1076,7 @@ static int __bbfs_unlink(char *name)
     // Free the entry
     SB_WRITE(entry->valid, 0);
     // Write the superblock
-    sb_flush();
-
-    return 0;
+    return sb_flush();
 }
 
 static int __bbfs_findnext(dir_t *dir)
