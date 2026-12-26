@@ -881,7 +881,7 @@ static int __bbfs_lseek(void *file, int offset, int whence)
 
     // Drop the cached page (after writing it, if it was modified). This is also
     // needed for files open for reading, which would read the old page again.
-    if (page_changed || pos > end) {
+    if (page_changed || (pos > end && !extend)) {
         __bbfs_page_end(f);
         if (block_changed)
             __bbfs_write_block_end(f);
