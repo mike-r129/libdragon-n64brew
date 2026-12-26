@@ -88,13 +88,18 @@ typedef struct {
     int32_t pos;                            ///< Current file position
     int16_t block;                          ///< Current block
     int16_t* block_prev_link;               ///< Pointer to the FAT entry that points to this block
-    uint32_t page_dirty_mask;               ///< Bitmap of dirty pages in current block
+    uint32_t page_dirty_mask;               ///< Bitmap of the pages that were written to the current block (only valid if BBFS_FLAGS_BLOCK_SHADOWED is set)
     int32_t final_size;                     ///< Final size of the file after a lazy extension (only valid if BBFS_FLAGS_LAZY_EXTEND is set)
     int8_t flags;                           ///< Flags
     uint8_t page_cache[NAND_PAGE_SIZE];     ///< Page cache
 } bbfs_openfile_t;
 
 _Static_assert(sizeof(bbfs_superblock_t) == NAND_BLOCK_SIZE, "bbfs_superblock_t size mismatch");
+
+/** @brief Bitmap of the pages that contain the bytes [pos, pos+len) of a file, which must be in the same block */
+#define BBFS_PAGE_MASK(pos, len) \
+    ((0xFFFFFFFFu << ((pos) % NAND_BLOCK_SIZE / NAND_PAGE_SIZE)) & \
+     (0xFFFFFFFFu >> (31 - ((pos) + (len) - 1) % NAND_BLOCK_SIZE / NAND_PAGE_SIZE)))
 
 /** @brief Running state of the filesystem */
 typedef struct {
@@ -458,8 +463,15 @@ static void __bbfs_page_end(bbfs_openfile_t *f)
         assert(f->flags & BBFS_FLAGS_PAGE_CACHED);
         int page_start = f->pos - (f->pos % NAND_PAGE_SIZE);
         nand_write_pages(NAND_ADDR_MAKE(f->block, 0, page_start % NAND_BLOCK_SIZE), 1, f->page_cache, true);
+        f->page_dirty_mask |= BBFS_PAGE_MASK(page_start, NAND_PAGE_SIZE);
     }
     f->flags &= ~(BBFS_FLAGS_PAGE_CACHED|BBFS_FLAGS_PAGE_CACHE_DIRTY);
+}
+
+static void __bbfs_next_block(bbfs_openfile_t *f)
+{
+    f->block_prev_link = &SB_FAT(f->block);
+    f->block = be16i(*f->block_prev_link);
 }
 
 static int __bbfs_block_read(bbfs_openfile_t *f, uint8_t *ptr, int len)
@@ -523,10 +535,8 @@ static int __bbfs_read(void *file, uint8_t *ptr, int len)
         toread -= n;
         read += n;
 
-        if (f->pos % NAND_BLOCK_SIZE == 0) {
-            f->block_prev_link = &SB_FAT(f->block);
-            f->block = be16i(*f->block_prev_link);
-        }
+        if (f->pos % NAND_BLOCK_SIZE == 0)
+            __bbfs_next_block(f);
     }
 
     return read;
@@ -556,21 +566,16 @@ static int __bbfs_allocate_block(int prev_block, bool big_file)
     return -1;
 }
 
-static int __bbfs_write_block_begin(bbfs_openfile_t *f)
+static void __bbfs_copy_page(int from, int to, int page)
 {
-    if ((f->flags & BBFS_FLAGS_BLOCK_SHADOWED) == 0) {
-        int final_size = f->flags & BBFS_FLAGS_LAZY_EXTEND ? f->final_size : be32(f->entry->size) - be16(f->entry->padding);
-        bool big_file = (f->flags & BBFS_FLAGS_CONTIGUOUS) || (final_size >= BBFS_BIGFILE_THRESHOLD);
-        f->block = __bbfs_allocate_block(be16i(*f->block_prev_link), big_file);
-        if (f->block < 0) {
-            // No free blocks: filesystem is full
-            errno = ENOSPC;
-            return -1;
-        }
-        nand_erase_block(NAND_ADDR_MAKE(f->block, 0, 0));
-        f->flags |= BBFS_FLAGS_BLOCK_SHADOWED;
+    uint8_t buf[NAND_PAGE_SIZE] __attribute__((aligned(16)));
+    bool good = nand_read_pages(NAND_ADDR_MAKE(from, page, 0), 1, buf, NULL, true) >= 0;
+    if (!good) {
+        // The page is damaged. Copy what is there, and write it without ECC,
+        // so that the copy is as unreadable as the original was.
+        nand_read_pages(NAND_ADDR_MAKE(from, page, 0), 1, buf, NULL, false);
     }
-    return 0;
+    nand_write_pages(NAND_ADDR_MAKE(to, page, 0), 1, buf, good);
 }
 
 static void __bbfs_write_block_end(bbfs_openfile_t *f)
@@ -581,6 +586,11 @@ static void __bbfs_write_block_end(bbfs_openfile_t *f)
         // that is replacing the old block with the new one.
         int16_t old = be16i(*f->block_prev_link);
         if (old != FAT_TERMINATOR) {
+            // The pages that were not written are only in the old block: copy them
+            for (int i=0; i<NAND_BLOCK_SIZE/NAND_PAGE_SIZE; i++) {
+                if (!(f->page_dirty_mask & (1u << i)))
+                    __bbfs_copy_page(old, f->block, i);
+            }
             int next = be16i(SB_FAT(old));
             SB_WRITE(SB_FAT(f->block), be16i(next));
             SB_WRITE(SB_FAT(old), be16i(FAT_UNUSED));
@@ -590,10 +600,32 @@ static void __bbfs_write_block_end(bbfs_openfile_t *f)
             SB_WRITE(*f->block_prev_link, be16i(f->block));
             SB_WRITE(SB_FAT(f->block), be16i(FAT_TERMINATOR));
         }
-        f->block_prev_link = &SB_FAT(f->block);
-        f->block = be16i(*f->block_prev_link);
         f->flags &= ~BBFS_FLAGS_BLOCK_SHADOWED;
     }
+}
+
+static int __bbfs_write_block_begin(bbfs_openfile_t *f, int len)
+{
+    if ((f->flags & BBFS_FLAGS_BLOCK_SHADOWED) && (f->page_dirty_mask & BBFS_PAGE_MASK(f->pos, len))) {
+        // One of the pages was already written to the new block, and a page can
+        // be written only once after an erase. Finish this block and shadow it again.
+        __bbfs_page_end(f);
+        __bbfs_write_block_end(f);
+    }
+    if ((f->flags & BBFS_FLAGS_BLOCK_SHADOWED) == 0) {
+        int final_size = f->flags & BBFS_FLAGS_LAZY_EXTEND ? f->final_size : be32(f->entry->size) - be16(f->entry->padding);
+        bool big_file = (f->flags & BBFS_FLAGS_CONTIGUOUS) || (final_size >= BBFS_BIGFILE_THRESHOLD);
+        f->block = __bbfs_allocate_block(be16i(*f->block_prev_link), big_file);
+        if (f->block < 0) {
+            // No free blocks: filesystem is full
+            errno = ENOSPC;
+            return -1;
+        }
+        nand_erase_block(NAND_ADDR_MAKE(f->block, 0, 0));
+        f->page_dirty_mask = 0;
+        f->flags |= BBFS_FLAGS_BLOCK_SHADOWED;
+    }
+    return 0;
 }
 
 static int __bbfs_block_write(bbfs_openfile_t *f, uint8_t *ptr, int len)
@@ -612,6 +644,7 @@ static int __bbfs_block_write(bbfs_openfile_t *f, uint8_t *ptr, int len)
             assert(!(f->flags & BBFS_FLAGS_PAGE_CACHED));
             n = len - (len % NAND_PAGE_SIZE);
             nand_write_pages(NAND_ADDR_MAKE(block, 0, f->pos % NAND_BLOCK_SIZE), n / NAND_PAGE_SIZE, ptr, true);
+            f->page_dirty_mask |= BBFS_PAGE_MASK(f->pos, n);
         } else {
             n = NAND_PAGE_SIZE - offset;
             if (n > len)
@@ -655,14 +688,14 @@ static int __bbfs_write(void *file, uint8_t *ptr, int len)
     // Process each block with __bbfs_block_write
     int written = 0;
     while (len > 0) {
-        // Shadow the current block if it wasn't already
-        if (__bbfs_write_block_begin(f) < 0)
-            return -1;
-
         int offset = f->pos % NAND_BLOCK_SIZE;
         int n = NAND_BLOCK_SIZE - offset;
         if (n > len)
             n = len;
+
+        // Shadow the current block if it wasn't already
+        if (__bbfs_write_block_begin(f, n) < 0)
+            return -1;
 
         int w = __bbfs_block_write(f, ptr, n);
         if (w < 0)
@@ -675,6 +708,7 @@ static int __bbfs_write(void *file, uint8_t *ptr, int len)
         // If we reached the end of the block, finish writing it
         if (f->pos % NAND_BLOCK_SIZE == 0) {
             __bbfs_write_block_end(f);
+            __bbfs_next_block(f);
         }
     }
 
