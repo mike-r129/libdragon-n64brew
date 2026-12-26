@@ -506,6 +506,8 @@ static int __bbfs_block_read(bbfs_openfile_t *f, uint8_t *ptr, int len)
     return read;
 }
 
+static void __bbfs_write_block_end(bbfs_openfile_t *f);
+
 static int __bbfs_read(void *file, uint8_t *ptr, int len)
 {
     bbfs_openfile_t *f = file;
@@ -517,6 +519,13 @@ static int __bbfs_read(void *file, uint8_t *ptr, int len)
     }
     if (f->pos >= size)
         return 0;
+
+    // If the current block is being written, its data is partly in the page cache,
+    // partly in the new block and partly in the old one. Finish it before reading.
+    if (f->flags & BBFS_FLAGS_BLOCK_SHADOWED) {
+        __bbfs_page_end(f);
+        __bbfs_write_block_end(f);
+    }
 
     int toread = size - f->pos;
     if (toread > len)
