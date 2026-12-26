@@ -909,6 +909,10 @@ static int __bbfs_ftruncate(void *file, int len)
         // that yet, as the user might be writing the data anyway.
         f->flags |= BBFS_FLAGS_LAZY_EXTEND;
         f->final_size = len;
+    } else {
+        // The file already has this size. If we were asked before to extend
+        // it, that is not wanted anymore.
+        f->flags &= ~BBFS_FLAGS_LAZY_EXTEND;
     }
 
     return 0;
