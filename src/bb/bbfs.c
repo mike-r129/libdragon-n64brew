@@ -759,12 +759,12 @@ static int __bbfs_lseek(void *file, int offset, int whence)
     bool page_changed = clamped_pos / NAND_PAGE_SIZE != f->pos / NAND_PAGE_SIZE;
     bool block_changed = clamped_pos / NAND_BLOCK_SIZE != f->pos / NAND_BLOCK_SIZE;
 
-    if (f->flags & BBFS_FLAGS_WRITING) {
-        if (page_changed) {
-            __bbfs_page_end(f);
-            if (block_changed)
-                __bbfs_write_block_end(f);
-        }
+    // Drop the cached page (after writing it, if it was modified). This is also
+    // needed for files open for reading, which would read the old page again.
+    if (page_changed) {
+        __bbfs_page_end(f);
+        if (block_changed)
+            __bbfs_write_block_end(f);
     }
 
     // Check if the current block changed
