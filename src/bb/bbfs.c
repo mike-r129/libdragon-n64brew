@@ -129,7 +129,8 @@ static bool bbfs_block_is_free(int block)
 {
     // A block that was freed since the last sb_flush() still belongs to a file in
     // the flash. Don't reuse it: the power might go off before the next sb_flush().
-    return SB_FAT(block) == FAT_UNUSED &&
+    // The number can come from a damaged FAT: outside of the flash, nothing is free.
+    return block >= 0 && block < bbfs_state.total_blocks && SB_FAT(block) == FAT_UNUSED &&
         !((bbfs_state.shadow_blocks[block / 8] | bbfs_state.saved_blocks[block / 8]) & (1 << (block % 8)));
 }
 
@@ -622,6 +623,7 @@ static void __bbfs_copy_page(int from, int to, int page)
     if (!good) {
         // The page is damaged. Copy what is there, and write it without ECC,
         // so that the copy is as unreadable as the original was.
+        memset(buf, 0, sizeof(buf));
         nand_read_pages(NAND_ADDR_MAKE(from, page, 0), 1, buf, NULL, false);
     }
     nand_write_pages(NAND_ADDR_MAKE(to, page, 0), 1, buf, good);
