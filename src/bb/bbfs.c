@@ -828,18 +828,19 @@ static void __bbfs_shrink(bbfs_entry_t *entry, int len)
         assert(be16i(*block_ptr) > 0);
         block_ptr = &SB_FAT(be16i(*block_ptr));
     }
-    if (be16i(*block_ptr) != FAT_TERMINATOR) {
-        // The current block terminates the chain. Then free all
-        // other blocks. See
-        int16_t *next = &SB_FAT(be16i(*block_ptr));
+    // The current block terminates the chain. Then free all other blocks. In a
+    // damaged FAT, stop at the first block that cannot belong to a file.
+    int block = be16i(*block_ptr);
+    if (block != FAT_TERMINATOR)
         SB_WRITE(*block_ptr, be16i(FAT_TERMINATOR));
-        while (be16i(*next) != FAT_TERMINATOR) {
-            block_ptr = next;
-            next = &SB_FAT(be16i(*block_ptr));
-            SB_WRITE(*block_ptr, be16i(FAT_UNUSED));
-            tracef(3, "shrink: free block %d", (int)(block_ptr - bbfs_superblock[0].fat));
-        }
-        SB_WRITE(*next, be16i(FAT_UNUSED));
+    while (block > 0 && block < bbfs_state.total_blocks) {
+        int16_t *link = &SB_FAT(block);
+        int next = be16i(*link);
+        if (next == FAT_UNUSED || next == FAT_BADBLOCK || next == FAT_RESERVED)
+            break;
+        tracef(3, "shrink: free block %d", block);
+        SB_WRITE(*link, be16i(FAT_UNUSED));
+        block = next;
     }
 
     // Truncate the file
