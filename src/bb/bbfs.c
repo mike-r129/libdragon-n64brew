@@ -407,7 +407,7 @@ static bbfs_entry_t *bbfs_find_entry(const char *name, bool *invalid_name)
 
     for (int i=0; i<BBFS_MAX_ENTRIES; i++) {
         bbfs_entry_t *entry = &bbfs_superblock[0].entries[i];
-        if (entry->valid && !strncmp(entry->name, name, namelen) && !strncmp(entry->ext, dot ? dot+1 : "", 3)) {
+        if (entry->valid && strnlen(entry->name, 8) == namelen && !memcmp(entry->name, name, namelen) && !strncmp(entry->ext, dot ? dot+1 : "", 3)) {
             return entry;
         }
     }
