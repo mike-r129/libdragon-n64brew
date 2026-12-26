@@ -601,11 +601,15 @@ static int __bbfs_allocate_block(int prev_block, bool big_file)
         return block;
 
     // If the file is small, search for a free block in the small area.
-    if (!big_file)
-        return bbfs_small_area_alloc();
+    if (!big_file) {
+        block = bbfs_small_area_alloc();
+        if (block >= 0)
+            return block;
+        // That area is full, but there can be free blocks elsewhere.
+    }
 
     // Search linearly for a free block from the beginning of the filesystem.
-    // We store there only large files, so the hope is that there is not much
+    // We store there mostly large files, so the hope is that there is not much
     // fragmentation
     for (int i=0; i<bbfs_state.total_blocks; i++) {
         if (bbfs_block_is_free(i))
