@@ -76,7 +76,7 @@ typedef struct {
 } bbfs_entry_t;
 
 /** @brief BBFS superblock */
-typedef struct {
+typedef struct __attribute__((aligned(8))) {
     int16_t fat[4096];                          ///< Block allocation table
     bbfs_entry_t entries[BBFS_MAX_ENTRIES];     ///< File entries
     bbfs_footer_t footer;                       ///< Footer
@@ -91,7 +91,7 @@ typedef struct {
     uint32_t page_dirty_mask;               ///< Bitmap of the pages that were written to the current block (only valid if BBFS_FLAGS_BLOCK_SHADOWED is set)
     int32_t final_size;                     ///< Final size of the file after a lazy extension (only valid if BBFS_FLAGS_LAZY_EXTEND is set)
     int8_t flags;                           ///< Flags
-    uint8_t page_cache[NAND_PAGE_SIZE];     ///< Page cache
+    uint8_t page_cache[NAND_PAGE_SIZE] __attribute__((aligned(8)));     ///< Page cache (aligned for the PI DMA)
 } bbfs_openfile_t;
 
 _Static_assert(sizeof(bbfs_superblock_t) == NAND_BLOCK_SIZE, "bbfs_superblock_t size mismatch");
@@ -553,7 +553,9 @@ static int __bbfs_block_read(bbfs_openfile_t *f, uint8_t *ptr, int len)
         int offset = f->pos % NAND_PAGE_SIZE;
         int n;
 
-        if (offset == 0 && len >= NAND_PAGE_SIZE) {
+        // The PI DMA only works with addresses that are multiples of 8. For
+        // any other, go through the page cache.
+        if (offset == 0 && len >= NAND_PAGE_SIZE && (uintptr_t)ptr % 8 == 0) {
             n = len - (len % NAND_PAGE_SIZE);
             if (nand_read_pages(NAND_ADDR_MAKE(f->block, 0, f->pos % NAND_BLOCK_SIZE), n / NAND_PAGE_SIZE, ptr, NULL, true) < 0)
                 return -1;
@@ -740,7 +742,7 @@ static int __bbfs_block_write(bbfs_openfile_t *f, uint8_t *ptr, int len)
         int offset = f->pos % NAND_PAGE_SIZE;
         int n;
 
-        if (offset == 0 && len >= NAND_PAGE_SIZE) {
+        if (offset == 0 && len >= NAND_PAGE_SIZE && (uintptr_t)ptr % 8 == 0) {
             // Fast path: write full pages. If the first one is in the page cache (after
             // seeking back to its start), forget that copy: all of it is overwritten.
             f->flags &= ~(BBFS_FLAGS_PAGE_CACHED|BBFS_FLAGS_PAGE_CACHE_DIRTY);
@@ -751,8 +753,11 @@ static int __bbfs_block_write(bbfs_openfile_t *f, uint8_t *ptr, int len)
             n = NAND_PAGE_SIZE - offset;
             if (n > len)
                 n = len;
-            // Slow path: read the page and modify it
-            if (__bbfs_page_begin(f) < 0)
+            // Slow path: read the page and modify it. If all of it is overwritten (from
+            // an address that the PI DMA does not support), there is nothing to read.
+            if (n == NAND_PAGE_SIZE)
+                f->flags |= BBFS_FLAGS_PAGE_CACHED;
+            else if (__bbfs_page_begin(f) < 0)
                 return -1;
             memcpy(f->page_cache + offset, ptr, n);
             // Record it that we will need to write it back later
