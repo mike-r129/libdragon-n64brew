@@ -370,6 +370,8 @@ static bbfs_entry_t *bbfs_find_entry(const char *name, bool *invalid_name)
     return NULL;
 }
 
+static int __bbfs_lseek(void *file, int offset, int whence);
+
 static void *__bbfs_open(char *name, int flags)
 {
     bool invalid_name = false;
@@ -428,7 +430,7 @@ static void *__bbfs_open(char *name, int flags)
     if (flags & O_TRUNC)
         SB_WRITE(entry->size, 0);
     if (flags & O_APPEND)
-        file->pos = be32(entry->size) - be16(entry->padding);
+        __bbfs_lseek(file, 0, SEEK_END);    // this also goes to the last block
     return file;
 }
 
