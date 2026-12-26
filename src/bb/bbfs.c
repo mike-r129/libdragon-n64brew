@@ -109,6 +109,7 @@ typedef struct {
     int small_area_idx;         ///< Start index of the area for small files (end of filesystem)
     int small_area_free;        ///< Number of free blocks in the small area
     int sb_block;               ///< Block of the current superblock, that is the newest valid one
+    uint8_t saved_blocks[4096*2/8];     ///< Bitmap of the blocks that are in use according to the current superblock in the flash
     uint8_t shadow_blocks[4096*2/8];    ///< Bitmap of the blocks that open files are writing to (they are not in the FAT yet)
 } bbfs_state_t;
 
@@ -126,8 +127,20 @@ static void bbfs_small_area_update(void);
 /** @brief Check if a block is free, so that it can be given to a file */
 static bool bbfs_block_is_free(int block)
 {
+    // A block that was freed since the last sb_flush() still belongs to a file in
+    // the flash. Don't reuse it: the power might go off before the next sb_flush().
     return SB_FAT(block) == FAT_UNUSED &&
-        !(bbfs_state.shadow_blocks[block / 8] & (1 << (block % 8)));
+        !((bbfs_state.shadow_blocks[block / 8] | bbfs_state.saved_blocks[block / 8]) & (1 << (block % 8)));
+}
+
+/** @brief Record which blocks are in use, when the FAT is the same as in the flash */
+static void bbfs_saved_blocks_update(void)
+{
+    memset(bbfs_state.saved_blocks, 0, sizeof(bbfs_state.saved_blocks));
+    for (int i=0; i<bbfs_state.total_blocks; i++) {
+        if (SB_FAT(i) != FAT_UNUSED)
+            bbfs_state.saved_blocks[i / 8] |= 1 << (i % 8);
+    }
 }
 
 static void bbfs_small_area_init(void)
@@ -196,6 +209,7 @@ static void bbfs_state_init(int nblocks)
     memset(&bbfs_state, 0, sizeof(bbfs_state));
     bbfs_state.total_blocks = nblocks;
     bbfs_state.num_superblocks = nblocks / 4096;
+    bbfs_saved_blocks_update();
     bbfs_small_area_init();
 }
 
@@ -283,6 +297,8 @@ static void sb_flush(void)
 
         bidx = (bidx+1) % 16;
     }
+
+    bbfs_saved_blocks_update();
 }
 
 static int bbfs_mount(void)
@@ -649,7 +665,15 @@ static int __bbfs_write_block_begin(bbfs_openfile_t *f, int len)
     if ((f->flags & BBFS_FLAGS_BLOCK_SHADOWED) == 0) {
         int final_size = f->flags & BBFS_FLAGS_LAZY_EXTEND ? f->final_size : be32(f->entry->size) - be16(f->entry->padding);
         bool big_file = (f->flags & BBFS_FLAGS_CONTIGUOUS) || (final_size >= BBFS_BIGFILE_THRESHOLD);
-        int block = __bbfs_allocate_block(be16i(*f->block_prev_link), big_file);
+        int prev_block = be16i(*f->block_prev_link);
+        int block = __bbfs_allocate_block(prev_block, big_file);
+        if (block < 0) {
+            // The only blocks left, if any, are those that were freed since the last
+            // sb_flush(). Use them: the old files are lost if the power goes off now,
+            // but the new one would be lost for sure if we fail.
+            memset(bbfs_state.saved_blocks, 0, sizeof(bbfs_state.saved_blocks));
+            block = __bbfs_allocate_block(prev_block, big_file);
+        }
         if (block < 0) {
             // No free blocks: filesystem is full
             errno = ENOSPC;
