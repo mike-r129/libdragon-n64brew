@@ -108,6 +108,7 @@ typedef struct {
     int total_blocks;           ///< Total number of blocks in the filesystem
     int small_area_idx;         ///< Start index of the area for small files (end of filesystem)
     int small_area_free;        ///< Number of free blocks in the small area
+    uint8_t shadow_blocks[4096*2/8];    ///< Bitmap of the blocks that open files are writing to (they are not in the FAT yet)
 } bbfs_state_t;
 
 static bbfs_superblock_t bbfs_superblock[2];
@@ -120,6 +121,13 @@ static bbfs_state_t bbfs_state;
 #define SB_FAT(bidx)   bbfs_superblock[(bidx) >> 12].fat[(bidx) & 0xFFF]
 
 static void bbfs_small_area_update(void);
+
+/** @brief Check if a block is free, so that it can be given to a file */
+static bool bbfs_block_is_free(int block)
+{
+    return SB_FAT(block) == FAT_UNUSED &&
+        !(bbfs_state.shadow_blocks[block / 8] & (1 << (block % 8)));
+}
 
 static void bbfs_small_area_init(void)
 {
@@ -135,7 +143,7 @@ static void bbfs_small_area_init(void)
     int area_size = 1024*1024 / NAND_BLOCK_SIZE;
     int free_blocks = 0;
     for (int i=total_blocks-area_size; i<total_blocks-16; i++) {
-        if (SB_FAT(i) == FAT_UNUSED)
+        if (bbfs_block_is_free(i))
             free_blocks++;
     }
 
@@ -153,7 +161,7 @@ static void bbfs_small_area_update(void)
         if (bbfs_state.small_area_idx == 0)
             break;
         bbfs_state.small_area_idx--;
-        if (SB_FAT(bbfs_state.small_area_idx) == FAT_UNUSED)
+        if (bbfs_block_is_free(bbfs_state.small_area_idx))
             bbfs_state.small_area_free++;
     }
 }
@@ -167,7 +175,7 @@ static int bbfs_small_area_alloc(void)
     // block so that we can reduce wear leveling.
     int block = RANDN(small_area_size) + bbfs_state.small_area_idx;
     for (int i=0; i<small_area_size; i++) {
-        if (SB_FAT(block) == FAT_UNUSED) {
+        if (bbfs_block_is_free(block)) {
             bbfs_state.small_area_free--;
             bbfs_small_area_update();
             return block;
@@ -556,7 +564,7 @@ static int __bbfs_allocate_block(int prev_block, bool big_file)
     // In general we prefer linear allocation as that is more likely to reduce
     // fragmentation. Check if the next block is free
     int block = prev_block+1;
-    if (prev_block != FAT_TERMINATOR && block < bbfs_state.total_blocks && SB_FAT(block) == FAT_UNUSED)
+    if (prev_block != FAT_TERMINATOR && block < bbfs_state.total_blocks && bbfs_block_is_free(block))
         return block;
 
     // If the file is small, search for a free block in the small area.
@@ -567,7 +575,7 @@ static int __bbfs_allocate_block(int prev_block, bool big_file)
     // We store there only large files, so the hope is that there is not much
     // fragmentation
     for (int i=0; i<bbfs_state.total_blocks; i++) {
-        if (SB_FAT(i) == FAT_UNUSED)
+        if (bbfs_block_is_free(i))
             return i;
     }
 
@@ -609,6 +617,7 @@ static void __bbfs_write_block_end(bbfs_openfile_t *f)
             SB_WRITE(*f->block_prev_link, be16i(f->block));
             SB_WRITE(SB_FAT(f->block), be16i(FAT_TERMINATOR));
         }
+        bbfs_state.shadow_blocks[f->block / 8] &= ~(1 << (f->block % 8));
         f->flags &= ~BBFS_FLAGS_BLOCK_SHADOWED;
     }
 }
@@ -624,12 +633,16 @@ static int __bbfs_write_block_begin(bbfs_openfile_t *f, int len)
     if ((f->flags & BBFS_FLAGS_BLOCK_SHADOWED) == 0) {
         int final_size = f->flags & BBFS_FLAGS_LAZY_EXTEND ? f->final_size : be32(f->entry->size) - be16(f->entry->padding);
         bool big_file = (f->flags & BBFS_FLAGS_CONTIGUOUS) || (final_size >= BBFS_BIGFILE_THRESHOLD);
-        f->block = __bbfs_allocate_block(be16i(*f->block_prev_link), big_file);
-        if (f->block < 0) {
+        int block = __bbfs_allocate_block(be16i(*f->block_prev_link), big_file);
+        if (block < 0) {
             // No free blocks: filesystem is full
             errno = ENOSPC;
             return -1;
         }
+        // No other file must get this block. We cannot use the FAT for this, because
+        // it is written to the flash whenever another file is closed.
+        bbfs_state.shadow_blocks[block / 8] |= 1 << (block % 8);
+        f->block = block;
         nand_erase_block(NAND_ADDR_MAKE(f->block, 0, 0));
         f->page_dirty_mask = 0;
         f->flags |= BBFS_FLAGS_BLOCK_SHADOWED;
