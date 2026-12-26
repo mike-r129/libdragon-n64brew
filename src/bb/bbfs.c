@@ -662,8 +662,9 @@ static int __bbfs_block_write(bbfs_openfile_t *f, uint8_t *ptr, int len)
         int n;
 
         if (offset == 0 && len >= NAND_PAGE_SIZE) {
-            // Fast path: write full pages
-            assert(!(f->flags & BBFS_FLAGS_PAGE_CACHED));
+            // Fast path: write full pages. If the first one is in the page cache (after
+            // seeking back to its start), forget that copy: all of it is overwritten.
+            f->flags &= ~(BBFS_FLAGS_PAGE_CACHED|BBFS_FLAGS_PAGE_CACHE_DIRTY);
             n = len - (len % NAND_PAGE_SIZE);
             nand_write_pages(NAND_ADDR_MAKE(block, 0, f->pos % NAND_BLOCK_SIZE), n / NAND_PAGE_SIZE, ptr, true);
             f->page_dirty_mask |= BBFS_PAGE_MASK(f->pos, n);
