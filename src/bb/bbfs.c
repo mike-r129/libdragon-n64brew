@@ -700,6 +700,8 @@ static int __bbfs_block_write(bbfs_openfile_t *f, uint8_t *ptr, int len)
     return written;
 }
 
+static int __bbfs_extend(bbfs_openfile_t *f, int until);
+
 static int __bbfs_write(void *file, uint8_t *ptr, int len)
 {
     bbfs_openfile_t *f = file;
@@ -707,6 +709,15 @@ static int __bbfs_write(void *file, uint8_t *ptr, int len)
     if (!(f->flags & BBFS_FLAGS_WRITING)) {
         errno = EBADF;
         return -1;
+    }
+
+    // If the position is past the end of the file, first fill the gap with zeros
+    int end = MAX((int)(be32(f->entry->size) - be16(f->entry->padding)), 0);
+    if (f->pos > end && len > 0) {
+        int pos = f->pos;
+        f->pos = end;
+        if (__bbfs_extend(f, pos) < 0)
+            return -1;
     }
 
     // Process each block with __bbfs_block_write
@@ -816,20 +827,22 @@ static int __bbfs_lseek(void *file, int offset, int whence)
     if (pos < 0)
         pos = 0;
 
-    int clamped_pos = pos;
-    if (pos > size)
-        clamped_pos = MAX(size, 0);
+    // A position past the end does not belong to any page or block: there, the
+    // current block is the one at the end, and nothing is in the page cache.
+    int end = MAX(size, 0);
+    int clamped_pos = MIN(pos, end);
+    int current_pos = MIN(f->pos, end);
 
     // If we've been asked to extend the file, and the user is seeking beyond
     // the current size, extend the file now. For this, go to its end first.
     bool extend = (f->flags & BBFS_FLAGS_LAZY_EXTEND) && MIN(pos, f->final_size) > clamped_pos;
 
-    bool page_changed = clamped_pos / NAND_PAGE_SIZE != f->pos / NAND_PAGE_SIZE;
-    bool block_changed = clamped_pos / NAND_BLOCK_SIZE != f->pos / NAND_BLOCK_SIZE;
+    bool page_changed = clamped_pos / NAND_PAGE_SIZE != current_pos / NAND_PAGE_SIZE;
+    bool block_changed = clamped_pos / NAND_BLOCK_SIZE != current_pos / NAND_BLOCK_SIZE;
 
     // Drop the cached page (after writing it, if it was modified). This is also
     // needed for files open for reading, which would read the old page again.
-    if (page_changed) {
+    if (page_changed || pos > end) {
         __bbfs_page_end(f);
         if (block_changed)
             __bbfs_write_block_end(f);
@@ -839,7 +852,7 @@ static int __bbfs_lseek(void *file, int offset, int whence)
     if (block_changed) {
         f->block_prev_link = &f->entry->block;
         f->block = be16i(*f->block_prev_link);
-        int newpos = extend ? clamped_pos : pos;
+        int newpos = clamped_pos;
         while (newpos >= NAND_BLOCK_SIZE) {
             f->block_prev_link = &SB_FAT(f->block);
             f->block = be16i(*f->block_prev_link);
