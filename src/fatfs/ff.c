@@ -5247,6 +5247,10 @@ FRESULT f_mkdir (
 					res = sync_fs(fs);
 				}
 			} else {
+#if FF_FS_EXFAT
+				sobj.sclust = dcl;					/* A chain of one cluster, for get_fat() on the exFAT volume */
+				sobj.objsize = (DWORD)fs->csize * SS(fs);
+#endif
 				remove_chain(&sobj, dcl, 0);		/* Could not register, remove the allocated cluster */
 			}
 		}
