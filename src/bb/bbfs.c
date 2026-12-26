@@ -437,7 +437,10 @@ static int __bbfs_page_begin(bbfs_openfile_t *f)
     if (!(f->flags & BBFS_FLAGS_PAGE_CACHED)) {
         int page_start = f->pos - (f->pos % NAND_PAGE_SIZE);
         int block = f->flags & BBFS_FLAGS_BLOCK_SHADOWED ? be16i(*f->block_prev_link) : f->block;
-        if (nand_read_pages(NAND_ADDR_MAKE(block, 0, page_start % NAND_BLOCK_SIZE), 1, f->page_cache, NULL, true) < 0) {
+        if ((f->flags & BBFS_FLAGS_BLOCK_SHADOWED) && block == FAT_TERMINATOR) {
+            // This is a totally new block: there is no old data to read
+            memset(f->page_cache, 0, NAND_PAGE_SIZE);
+        } else if (nand_read_pages(NAND_ADDR_MAKE(block, 0, page_start % NAND_BLOCK_SIZE), 1, f->page_cache, NULL, true) < 0) {
             errno = EIO;
             return -1;
         }
