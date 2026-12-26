@@ -625,10 +625,12 @@ static void __bbfs_copy_page(int from, int to, int page)
     uint8_t buf[NAND_PAGE_SIZE] __attribute__((aligned(16)));
     bool good = nand_read_pages(NAND_ADDR_MAKE(from, page, 0), 1, buf, NULL, true) >= 0;
     if (!good) {
-        // The page is damaged. Copy what is there, and write it without ECC,
-        // so that the copy is as unreadable as the original was.
+        // The page is damaged, and its copy must be as unreadable. Without ECC data,
+        // the controller could take it for a good page with one wrong bit in each half.
+        // Two wrong bits in each half are always more than it can correct.
         memset(buf, 0, sizeof(buf));
-        nand_read_pages(NAND_ADDR_MAKE(from, page, 0), 1, buf, NULL, false);
+        buf[0] = buf[256] = 0x01;
+        buf[255] = buf[511] = 0x80;
     }
     nand_write_pages(NAND_ADDR_MAKE(to, page, 0), 1, buf, good);
 }
