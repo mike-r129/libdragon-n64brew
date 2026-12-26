@@ -740,8 +740,9 @@ static int __bbfs_write(void *file, uint8_t *ptr, int len)
 
 static int __bbfs_extend(bbfs_openfile_t *f, int until)
 {
-    // Call this function only when at end of file
-    assert(f->pos == be32(f->entry->size));
+    // Call this function only when at end of file (the size of files that were
+    // truncated by older versions of this code can be negative)
+    assert(f->pos >= (int)(be32(f->entry->size) - be16(f->entry->padding)));
 
     // Extend the file
     #ifdef N64
@@ -759,7 +760,7 @@ static int __bbfs_extend(bbfs_openfile_t *f, int until)
         if (w < 0)
             return w;
     }
-    assert(f->pos == be32(f->entry->size));
+    assert(f->pos == be32(f->entry->size) - be16(f->entry->padding));
     assert(f->pos == until);
     return 0;
 }
@@ -816,7 +817,11 @@ static int __bbfs_lseek(void *file, int offset, int whence)
 
     int clamped_pos = pos;
     if (pos > size)
-        clamped_pos = size;
+        clamped_pos = MAX(size, 0);
+
+    // If we've been asked to extend the file, and the user is seeking beyond
+    // the current size, extend the file now. For this, go to its end first.
+    bool extend = (f->flags & BBFS_FLAGS_LAZY_EXTEND) && MIN(pos, f->final_size) > clamped_pos;
 
     bool page_changed = clamped_pos / NAND_PAGE_SIZE != f->pos / NAND_PAGE_SIZE;
     bool block_changed = clamped_pos / NAND_BLOCK_SIZE != f->pos / NAND_BLOCK_SIZE;
@@ -833,7 +838,7 @@ static int __bbfs_lseek(void *file, int offset, int whence)
     if (block_changed) {
         f->block_prev_link = &f->entry->block;
         f->block = be16i(*f->block_prev_link);
-        int newpos = pos;
+        int newpos = extend ? clamped_pos : pos;
         while (newpos >= NAND_BLOCK_SIZE) {
             f->block_prev_link = &SB_FAT(f->block);
             f->block = be16i(*f->block_prev_link);
@@ -841,9 +846,8 @@ static int __bbfs_lseek(void *file, int offset, int whence)
         }
     }
 
-    if (f->flags & BBFS_FLAGS_LAZY_EXTEND && pos > size) {
-        // We've been asked to extend the file, and the user is seeking
-        // beyond the current size. Extend the file now.
+    if (extend) {
+        f->pos = clamped_pos;
         if (pos >= f->final_size)
             pos = f->final_size;
         int err = __bbfs_extend(file, pos);
@@ -895,20 +899,23 @@ static int __bbfs_ftruncate(void *file, int len)
 static int __bbfs_close(void *file)
 {
     bbfs_openfile_t *f = file;
+    int ret = 0;
     if (f->flags & BBFS_FLAGS_WRITING) {
+        // Check if we need to finish extending the file. Calling
+        // lseek will extend it if necessary.
+        if (f->flags & BBFS_FLAGS_LAZY_EXTEND) {
+            if (__bbfs_lseek(file, f->final_size, SEEK_SET) < 0)
+                ret = -1;
+        }
         // Flush writing the current page/block
         __bbfs_page_end(f);
         __bbfs_write_block_end(f);
-        // Check if we need to finish extending the file. Calling
-        // lseek will extend it if necessary.
-        if (f->flags & BBFS_FLAGS_LAZY_EXTEND)
-            __bbfs_lseek(file, f->final_size, SEEK_SET);
         // Write the superblock if dirty
         sb_flush();
     }
 
     free(file);
-    return 0;
+    return ret;
 }
 
 
