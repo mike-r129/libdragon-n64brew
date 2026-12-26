@@ -882,7 +882,11 @@ static int __bbfs_ftruncate(void *file, int len)
         if (f->pos > len)
             __bbfs_lseek(file, len, SEEK_SET);
         // Flush writing the current page/block (if any)
+        __bbfs_page_end(f);
+        __bbfs_write_block_end(f);
         __bbfs_shrink(f->entry, len);
+        // If we're now at the end of the file, the current block might be gone
+        f->block = be16i(*f->block_prev_link);
         // Even if we were asked before to extend the file, now
         // we've been asked to reduce it (against its original size),
         // so there's no need to extend it anymore.
