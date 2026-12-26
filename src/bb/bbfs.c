@@ -108,6 +108,7 @@ typedef struct {
     int total_blocks;           ///< Total number of blocks in the filesystem
     int small_area_idx;         ///< Start index of the area for small files (end of filesystem)
     int small_area_free;        ///< Number of free blocks in the small area
+    int sb_block;               ///< Block of the current superblock, that is the newest valid one
     uint8_t shadow_blocks[4096*2/8];    ///< Bitmap of the blocks that open files are writing to (they are not in the FAT yet)
 } bbfs_state_t;
 
@@ -230,6 +231,12 @@ static void sb_record_write(void *data, int len)
     sb_record_write(&a, sizeof(a)); \
 })
 
+static bool sb_is_current(int block)
+{
+    return block == bbfs_state.sb_block ||
+        (bbfs_state.num_superblocks > 1 && block == be16(bbfs_superblock[0].footer.link));
+}
+
 static void sb_flush(void)
 {    
     if (!bbfs_state.sb_dirty[0] && !bbfs_state.sb_dirty[1]) {
@@ -239,6 +246,12 @@ static void sb_flush(void)
 
     int sb_area = bbfs_state.total_blocks - 16;
     int bidx = RANDN(16);
+
+    // Select random superblock entries, but never overwrite the current ones: they
+    // are still needed if the power goes off before the new ones are complete.
+    while (sb_is_current(sb_area + bidx) ||
+           (bbfs_state.num_superblocks > 1 && sb_is_current(sb_area + (bidx+1) % 16)))
+        bidx = (bidx+1) % 16;
 
     // Write superblocks in reverse order. We can have 2 superblocks in case
     // of a 128 MiB flash, and the first superblock contains a link to the
@@ -254,7 +267,6 @@ static void sb_flush(void)
         sb->footer.checksum = 0;
         SB_WRITE(sb->footer.checksum, be16(BBFS_CHECKSUM - sb_calc_checksum(sb)));
 
-        // Select a random superblock entry, and erase it
         nand_erase_block(NAND_ADDR_MAKE(sb_area + bidx, 0, 0));
 
         // TODO: we could use the dirty mask here to switch between writing new data
@@ -266,6 +278,8 @@ static void sb_flush(void)
         // Fill the link in the previous superblock
         if (sbidx > 0)
             SB_WRITE(sb[-1].footer.link, be16(sb_area+bidx));
+        else
+            bbfs_state.sb_block = sb_area+bidx;
 
         bidx = (bidx+1) % 16;
     }
@@ -358,6 +372,7 @@ static int bbfs_mount(void)
         // Superblock correctly initialized
         tracef(2, "superblock %x: mounted", sb_area+idx);
         bbfs_state_init(total_blocks);
+        bbfs_state.sb_block = sb_area+idx;
         return 0;
     }
 
