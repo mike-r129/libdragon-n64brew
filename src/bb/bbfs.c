@@ -35,8 +35,8 @@
 #endif
 /// @endcond
 
-/** @brief Calculate a random number in range [0..n), assuming RAND_MAX = (1<<31)-1 */
-#define RANDN(n)                (((uint64_t)__rand32() * (n)) >> 31)
+/** @brief Calculate a random number in range [0..n) */
+#define RANDN(n)                (((uint64_t)__rand32() * (n)) >> 32)
 
 /** @brief Create a 32-bit FOURCC code from four characters. */
 #define FOURCC(d, c, b, a)      ((a) | ((b) << 8) | ((c) << 16) | ((d) << 24))
