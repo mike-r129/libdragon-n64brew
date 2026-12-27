@@ -353,6 +353,15 @@ static void atb_write_ivsource(int idx, uint32_t pi_address)
     PI_BB_ATB_LOWER[idx] = pi_address / NAND_BLOCK_SIZE;
 }
 
+/** @brief PI address of an ATB entry (the upper 16 bits of the entry are the NAND block) */
+static uint32_t atb_read_pi_address(int idx)
+{
+    // Read the whole register: GCC makes a 16-bit read of "PI_BB_ATB_LOWER[idx] & 0xFFFF".
+    uint32_t entry = PI_BB_ATB_LOWER[idx];
+    asm("" : "+r"(entry));
+    return (entry & 0xFFFF) * NAND_BLOCK_SIZE;
+}
+
 void nand_mmap_begin(void)
 {
     assertf(mmap_atb_idx == -1, "nand_mmap_end() was not called");
@@ -367,11 +376,12 @@ int nand_mmap(uint32_t pi_address, int16_t *blocks, nand_mmap_flags_t flags)
     assertf(pi_address % NAND_BLOCK_SIZE == 0, "PI address must be block-aligned (0x%08lX)", pi_address);
 
     if (mmap_atb_idx > 0) {
-        uint32_t prev_pi_address = PI_BB_ATB_LOWER[mmap_atb_idx-1] * NAND_BLOCK_SIZE;
+        uint32_t prev_pi_address = atb_read_pi_address(mmap_atb_idx-1);
         assertf(pi_address >= prev_pi_address, "PI addresses must be in increasing order (0x%08lX < 0x%08lX)", pi_address, prev_pi_address);
     }
 
     if (flags & NAND_MMAP_ENCRYPTED) {
+        assertf(pi_address != 0, "encrypted blocks cannot be mapped at PI address 0");
         if (mmap_atb_idx >= PI_BB_ATB_MAX_ENTRIES)
             return -1;
         atb_write_ivsource(mmap_atb_idx++, pi_address - NAND_BLOCK_SIZE);
@@ -394,7 +404,8 @@ int nand_mmap(uint32_t pi_address, int16_t *blocks, nand_mmap_flags_t flags)
             // alignment. For instance, given a PI address of 0x10010000,
             // we can only map 0x10000 bytes (4 blocks) in a single ATB entry.
             int nseq_log2 = 31 - __builtin_clz(nseq);
-            int piaddr_align = __builtin_ctz(pi_address / NAND_BLOCK_SIZE);
+            // Address 0 is aligned to every size.
+            int piaddr_align = pi_address ? __builtin_ctz(pi_address / NAND_BLOCK_SIZE) : 15;
             int n_log2 = MIN(MIN(nseq_log2, piaddr_align), 15);
             int n = 1 << n_log2;
 
@@ -418,7 +429,7 @@ void nand_mmap_end(void)
     if (mmap_atb_idx < PI_BB_ATB_MAX_ENTRIES) {
         uint32_t pi_address = 0;
         if (mmap_atb_idx > 0)
-            pi_address = PI_BB_ATB_LOWER[mmap_atb_idx-1] * NAND_BLOCK_SIZE + NAND_BLOCK_SIZE;
+            pi_address = atb_read_pi_address(mmap_atb_idx-1) + NAND_BLOCK_SIZE;
         for (; mmap_atb_idx < PI_BB_ATB_MAX_ENTRIES; mmap_atb_idx++) {
             atb_write(mmap_atb_idx, pi_address, 0, 0);
             pi_address += NAND_BLOCK_SIZE;

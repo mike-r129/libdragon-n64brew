@@ -338,6 +338,7 @@ static int bbfs_mount(void)
     bbfs_footer_t footers[16];
     int nf = 0;
     int total_blocks = nand_get_size() / NAND_BLOCK_SIZE;
+    if (total_blocks == 0) return BBFS_ERR_SUPERBLOCK; // unknown chip
     bool must_be_linked = total_blocks > 4096;
     int sb_area = total_blocks - 16;
 
@@ -430,11 +431,11 @@ static int bbfs_mount(void)
 static bbfs_entry_t *bbfs_find_entry(const char *name, bool *invalid_name)
 {
     char *dot = strchr(name, '.');
-    if (dot - name > 8 || (dot && strlen(dot+1) > 3)) {
+    int namelen = dot ? dot-name : strlen(name);
+    if (namelen > 8 || !name[0] || (dot && strlen(dot+1) > 3)) {
         if (invalid_name) *invalid_name = true;
         return NULL;
     }
-    int namelen = dot ? dot-name : strlen(name);
 
     for (int i=0; i<BBFS_MAX_ENTRIES; i++) {
         bbfs_entry_t *entry = &bbfs_superblock[0].entries[i];
@@ -711,9 +712,13 @@ static int __bbfs_write_block_begin(bbfs_openfile_t *f, int len)
         if (block < 0) {
             // The only blocks left, if any, are those that were freed since the last
             // sb_flush(). Use them: the old files are lost if the power goes off now,
-            // but the new one would be lost for sure if we fail.
+            // but the new one would be lost for sure if we fail. Remember them all the
+            // same: other blocks can become free before the next sb_flush().
+            uint8_t saved_blocks[sizeof(bbfs_state.saved_blocks)];
+            memcpy(saved_blocks, bbfs_state.saved_blocks, sizeof(saved_blocks));
             memset(bbfs_state.saved_blocks, 0, sizeof(bbfs_state.saved_blocks));
             block = __bbfs_allocate_block(prev_block, big_file);
+            memcpy(bbfs_state.saved_blocks, saved_blocks, sizeof(saved_blocks));
         }
         if (block < 0) {
             // No free blocks: filesystem is full
@@ -1262,15 +1267,30 @@ static void fsck_filenames(fsck_state_t *state, bool fix_errors)
     }
 }
 
-static void fsck_random_name(fsck_state_t *state, char *name)
+static void fsck_random_name(bbfs_entry_t *entry)
 {
-    // Loop until we find a unique name for this file. We trust the bloom filter
-    // here; if the bloom filter says the name is unique, we assume it is.
+    // Loop until we find a name that no other file has.
+    char *name = (char*)entry;
+    bool taken;
     memcpy(name, "FSCK0000XXX", 11);
     do {
         for (int i=4; i<8; i++)
             name[i] = '0' + (rand() % 10);
-    } while (fsck_hash_insert(state, fsck_hash_filename(name)));
+        taken = false;
+        for (int i=0; i<BBFS_MAX_ENTRIES && !taken; i++) {
+            bbfs_entry_t *other = &bbfs_superblock[0].entries[i];
+            taken = other != entry && other->valid && !memcmp(other, entry, 11);
+        }
+    } while (taken);
+}
+
+/** @brief True if a chain may go on with this block: it is a block for files, and no chain had it before */
+static bool fsck_block_ok(fsck_state_t *state, int16_t block)
+{
+    if (block <= 0 || block >= bbfs_state.total_blocks) return false;
+    if (state->used_blocks[block / 8] & (1 << (block % 8))) return false;
+    int16_t next = be16i(SB_FAT(block));
+    return next != FAT_BADBLOCK && next != FAT_RESERVED;
 }
 
 static void fsck_fatchains(fsck_state_t *state, bool fix_errors)
@@ -1282,9 +1302,10 @@ static void fsck_fatchains(fsck_state_t *state, bool fix_errors)
             int16_t block = be16i(*block_ptr);
             int num_blocks = be32(entry->size) / NAND_BLOCK_SIZE;
             bool corrupted = false;
+            int good_blocks = 0;
 
             for (int j=0; j<num_blocks; j++) {
-                if (block < 0 || block >= bbfs_state.total_blocks) {
+                if (!fsck_block_ok(state, block)) {
                     state->num_errors++;
                     tracef(1, "invalid block number %d in file %.*s.%.*s", block, 8, entry->name, 3, entry->ext);
                     if (fix_errors) {
@@ -1294,13 +1315,11 @@ static void fsck_fatchains(fsck_state_t *state, bool fix_errors)
                     break;
                 }
                 state->used_blocks[block / 8] |= 1 << (block % 8);
+                good_blocks++;
                 if (j < num_blocks-1 && SB_FAT(block) == FAT_TERMINATOR) {
                     state->num_errors++;
                     tracef(1, "missing block after %d in file %.*s.%.*s", block, 8, entry->name, 3, entry->ext);
-                    if (fix_errors) {
-                        SB_WRITE(*block_ptr, be16i(FAT_TERMINATOR));
-                        corrupted = true;
-                    }
+                    if (fix_errors) corrupted = true;
                     break;
                 }
                 block_ptr = &SB_FAT(block);
@@ -1317,7 +1336,12 @@ static void fsck_fatchains(fsck_state_t *state, bool fix_errors)
             }
 
             if (corrupted) {
-                fsck_random_name(state, entry->name);
+                if (good_blocks < num_blocks) {
+                    // The end of the file is gone: its size is what is left
+                    SB_WRITE(entry->size, be32(good_blocks * NAND_BLOCK_SIZE));
+                    SB_WRITE(entry->padding, 0);
+                }
+                fsck_random_name(entry);
                 sb_record_write(entry->name, 11);
             }
         }
@@ -1333,14 +1357,21 @@ static void fsck_blocks(fsck_state_t *state, bool fix_errors)
             state->num_errors++;
             tracef(1, "block %d is not marked as free but is not part of any file", block);
             if (fix_errors) {
-                // Go through the chain from here. Mark all blocks as used
+                // Go through the chain from here. Mark all blocks as used, and
+                // end the chain where it does not lead to another lost block.
                 int num_blocks = 0;
                 int16_t cur = block;
-                do {
+                while (1) {
                     state->used_blocks[cur / 8] |= 1 << (cur % 8);
                     num_blocks++;
-                    cur = be16i(SB_FAT(cur));
-                } while (cur != FAT_TERMINATOR);
+                    next = be16i(SB_FAT(cur));
+                    if (next == FAT_TERMINATOR) break;
+                    if (!fsck_block_ok(state, next)) {
+                        SB_WRITE(SB_FAT(cur), be16i(FAT_TERMINATOR));
+                        break;
+                    }
+                    cur = next;
+                }
 
                 // Find a free entry in the superblock and store the block there
                 for (int j=0; j<BBFS_MAX_ENTRIES; j++) {
@@ -1350,7 +1381,7 @@ static void fsck_blocks(fsck_state_t *state, bool fix_errors)
                         entry->block = be16i(block);
                         entry->size = be32(num_blocks * NAND_BLOCK_SIZE);
                         entry->padding = 0;
-                        fsck_random_name(state, entry->name);
+                        fsck_random_name(entry);
                         sb_record_write(entry, sizeof(bbfs_entry_t));
                         break;
                     }
